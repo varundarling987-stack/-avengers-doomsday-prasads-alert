@@ -1,99 +1,31 @@
-import hashlib
-import json
 import os
 import sys
-from pathlib import Path
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import requests
 
-ROOT = Path(__file__).parent
-CONFIG = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
-STATE_FILE = ROOT / "state.json"
-BOOKING_URL = CONFIG["booking_url"]
+MOVIE = "Avengers: Doomsday"
+THEATRE = "Prasads Multiplex, Hyderabad"
+DATE = "17 December 2026"
+BOOKING_URL = "https://in.bookmyshow.com/cinemas/HYD/prasads-multiplex-hyderabad/buytickets/PRHN/20261217"
 
-def load_state():
-    if STATE_FILE.exists():
-        try:
-            return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            pass
-    return {"last_fingerprint": ""}
-
-def get_authorized_availability():
-    """
-    Reads an availability JSON feed that you are authorized to access.
-    Do not point this at undocumented/private BookMyShow APIs or scrape
-    BookMyShow pages. Ask the provider/theatre for an approved feed or
-    integration. Expected JSON format is documented in README.md.
-    """
-    feed_url = os.getenv("AVAILABILITY_FEED_URL", "").strip()
-    if not feed_url:
-        raise RuntimeError(
-            "AVAILABILITY_FEED_URL is missing. Configure an authorized "
-            "availability JSON feed; this project does not scrape BookMyShow."
-        )
-
-    response = requests.get(feed_url, timeout=20)
-    response.raise_for_status()
-    data = response.json()
-
-    expected = {
-        "movie": CONFIG["movie"],
-        "theatre": CONFIG["theatre"],
-        "date": CONFIG["date"],
-    }
-    for key, expected_value in expected.items():
-        if str(data.get(key, "")).strip().casefold() != expected_value.casefold():
-            raise ValueError(
-                f"Feed {key!r} did not match configured value "
-                f"{expected_value!r}. Check your feed mapping."
-            )
-
-    if not isinstance(data.get("shows", []), list):
-        raise ValueError("Feed field 'shows' must be a list.")
-    return data
-
-def fingerprint(data):
-    normalized = {
-        "status": str(data.get("status", "")).lower(),
-        "shows": sorted([
-            {
-                "time": str(show.get("time", "")),
-                "booking_url": str(show.get("booking_url", BOOKING_URL)),
-                "availability": str(show.get("availability", "available")).lower(),
-            }
-            for show in data.get("shows", [])
-        ], key=lambda x: (x["time"], x["booking_url"]))
-    }
-    raw = json.dumps(normalized, sort_keys=True).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()
-
-def is_open(data):
-    status_open = str(data.get("status", "")).lower() in {
-        "open", "available", "book tickets"
-    }
-    available_shows = [
-        s for s in data.get("shows", [])
-        if str(s.get("availability", "available")).lower()
-        in {"available", "fast filling", "open"}
-    ]
-    return status_open or bool(available_shows)
-
-def telegram_notify(message):
+def send_telegram(message):
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id:
-        raise RuntimeError("Telegram secrets are missing.")
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    r = requests.post(url, json={"chat_id": chat_id, "text": message}, timeout=20)
-    r.raise_for_status()
+        print("Telegram not configured; skipping.")
+        return False
+    response = requests.post(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        json={"chat_id": chat_id, "text": message, "disable_web_page_preview": False},
+        timeout=20,
+    )
+    response.raise_for_status()
+    print("Telegram reminder sent.")
+    return True
 
-def whatsapp_notify(movie, theatre, date, show_summary, booking_url):
-    """
-    Uses an approved WhatsApp Business Cloud API template.
-    Create/approve a template with four text variables:
-    movie, theatre, date, show_summary. Set WA_TEMPLATE_NAME and WA_LANGUAGE.
-    """
+def send_whatsapp(movie, theatre, date):
     token = os.getenv("WA_ACCESS_TOKEN", "").strip()
     phone_number_id = os.getenv("WA_PHONE_NUMBER_ID", "").strip()
     recipient = os.getenv("WA_TO", "").strip()
@@ -102,7 +34,8 @@ def whatsapp_notify(movie, theatre, date, show_summary, booking_url):
     graph_version = os.getenv("WA_GRAPH_VERSION", "v27.0").strip()
 
     if not all([token, phone_number_id, recipient]):
-        raise RuntimeError("WhatsApp Cloud API secrets are missing.")
+        print("WhatsApp not configured; skipping.")
+        return False
 
     url = f"https://graph.facebook.com/{graph_version}/{phone_number_id}/messages"
     payload = {
@@ -118,61 +51,55 @@ def whatsapp_notify(movie, theatre, date, show_summary, booking_url):
                     {"type": "text", "text": movie},
                     {"type": "text", "text": theatre},
                     {"type": "text", "text": date},
-                    {"type": "text", "text": show_summary[:900]}
-                ]
-            }]
-        }
+                    {"type": "text", "text": BOOKING_URL},
+                ],
+            }],
+        },
     }
-    r = requests.post(
+    response = requests.post(
         url, json=payload,
         headers={"Authorization": f"Bearer {token}"},
-        timeout=20
+        timeout=20,
     )
-    r.raise_for_status()
+    response.raise_for_status()
+    print("WhatsApp reminder sent.")
+    return True
 
 def main():
-    state = load_state()
-    data = get_authorized_availability()
-
-    if not is_open(data):
-        print("No available show reported by the authorized feed.")
-        return
-
-    current = fingerprint(data)
-    if current == state.get("last_fingerprint"):
-        print("Availability unchanged; no duplicate alert.")
-        return
-
-    shows = data.get("shows", [])
-    summary = ", ".join(
-        f'{s.get("time", "Showtime TBA")} ({s.get("availability", "available")})'
-        for s in shows
-    ) or "Booking is reported open; check the booking page."
-
-    booking_url = next(
-        (s.get("booking_url") for s in shows if s.get("booking_url")),
-        BOOKING_URL
-    )
+    now = datetime.now(ZoneInfo("Asia/Kolkata"))
     message = (
-        "🎬 BOOKING OPEN — Avengers: Doomsday\n"
-        "📍 Prasads Multiplex, Hyderabad\n"
-        "📅 17 December 2026\n"
-        f"🕒 Shows: {summary}\n"
-        "💺 Preference: Any available seats\n"
-        f"🎟️ Book now: {booking_url}\n\n"
-        "Open the link and select seats manually. Availability can change quickly."
+        "⏰ BOOKING CHECK REMINDER\n"
+        f"🎬 {MOVIE}\n"
+        f"📍 {THEATRE}\n"
+        f"📅 {DATE}\n"
+        "💺 Check for any available seats. Availability is not verified by this reminder.\n"
+        f"🎟️ Open BookMyShow: {BOOKING_URL}\n"
+        f"🕒 Reminder time: {now.strftime('%d-%m-%Y %I:%M %p')} IST\n"
+        "Please check the show and seat availability manually before booking."
     )
 
-    # Send both notifications; if either fails, the workflow fails and state
-    # is not updated, allowing a retry on the next run.
-    telegram_notify(message)
-    whatsapp_notify(
-        CONFIG["movie"], CONFIG["theatre"], CONFIG["date"], summary, booking_url
-    )
+    sent = 0
+    errors = []
+    try:
+        if send_telegram(message):
+            sent += 1
+    except Exception as exc:
+        errors.append(f"Telegram: {exc}")
 
-    state["last_fingerprint"] = current
-    STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
-    print("Telegram and WhatsApp alerts sent.")
+    try:
+        if send_whatsapp(MOVIE, THEATRE, DATE):
+            sent += 1
+    except Exception as exc:
+        errors.append(f"WhatsApp: {exc}")
+
+    if errors:
+        raise RuntimeError("; ".join(errors))
+    if sent == 0:
+        raise RuntimeError(
+            "No notification channel is configured. Add Telegram and/or WhatsApp "
+            "credentials in GitHub Actions secrets."
+        )
+    print(f"Reminder delivered through {sent} channel(s).")
 
 if __name__ == "__main__":
     try:
